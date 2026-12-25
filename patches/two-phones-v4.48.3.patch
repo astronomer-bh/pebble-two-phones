@@ -1,0 +1,2228 @@
+diff --git a/include/pbl/bluetooth/adv.h b/include/pbl/bluetooth/adv.h
+index 6a63a23d..18fb92c1 100644
+--- a/include/pbl/bluetooth/adv.h
++++ b/include/pbl/bluetooth/adv.h
+@@ -99,4 +99,21 @@ void pbl_bt_adv_enable(struct pbl_bt_adv *adv, uint16_t short_secs);
+  */
+ void pbl_bt_adv_disable(struct pbl_bt_adv *adv);
+ 
++/**
++ * @brief Limit how many bonded peers advertisements that bring peers back are for.
++ *
++ * Once as many are connected, those (see @c resume_short_secs) are off air.
++ *
++ * @param max Number of peers, SIZE_MAX, the default, for every bonded one.
++ */
++void pbl_bt_adv_set_max_peers(size_t max);
++
++/**
++ * @brief Limit how many connections leave advertising on air.
++ *
++ * @param max Number of connections from which nothing is advertised; what the stack is built for,
++ *   the default, is the most.
++ */
++void pbl_bt_adv_set_max_conns(unsigned int max);
++
+ /** @} */
+diff --git a/include/pbl/bluetooth/prf_store.h b/include/pbl/bluetooth/prf_store.h
+index 0cc9eb10..0384c163 100644
+--- a/include/pbl/bluetooth/prf_store.h
++++ b/include/pbl/bluetooth/prf_store.h
+@@ -7,6 +7,8 @@
+ 
+ #include <pbl/bluetooth/gap.h>
+ 
++#include <nimble/ble.h>
++
+ struct ble_store_value_sec;
+ 
+ /**
+@@ -116,4 +118,15 @@ int pbl_bt_prf_store_wipe(void);
+  */
+ void pbl_bt_prf_store_init(void);
+ 
++/**
++ * @brief Tell NimBLE's store, which mirrors one bonding here, of a second phone.
++ *
++ * The bonding mirrored is the one written last. With two phones it is the main phone's instead.
++ * For @c NIMBLE_STORE_SETTINGS_PRF_MIRROR.
++ *
++ * @param has_two Whether two phones may be bonded.
++ * @param second Identity address of the second phone, NULL if there is none.
++ */
++void pbl_bt_prf_store_set_second(bool has_two, const ble_addr_t *second);
++
+ /** @} */
+diff --git a/include/pbl/pp/transports/gatt.h b/include/pbl/pp/transports/gatt.h
+index a9e8032a..e76c7b70 100644
+--- a/include/pbl/pp/transports/gatt.h
++++ b/include/pbl/pp/transports/gatt.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+@@ -44,6 +45,8 @@ struct pbl_pp_gatt_config {
+    */
+   void (*set_responsiveness)(uint16_t conn_handle, struct pbl_bt_responsiveness_req *req,
+                              enum pbl_bt_response_time_state state, uint16_t max_period_secs);
++  /** Whether a phone may open a session, called on the main thread. NULL accepts any. */
++  bool (*accepts)(uint16_t conn_handle);
+ };
+ 
+ /**
+diff --git a/pebble/apps/system/settings/bluetooth.c b/pebble/apps/system/settings/bluetooth.c
+index 39e61c35..2125443b 100644
+--- a/pebble/apps/system/settings/bluetooth.c
++++ b/pebble/apps/system/settings/bluetooth.c
+@@ -30,6 +30,8 @@
+ #include <pebble/services/bluetooth/bonding.h>
+ #include <pebble/services/bluetooth/link.h>
+ #include <pebble/services/bluetooth/local_id.h>
++#include <pebble/services/bluetooth/pairability.h>
++#include <pebble/services/bluetooth/second_phone.h>
+ #include <resource/resource_ids.auto.h>
+ #include <shell/normal/app_idle_timeout.h>
+ #include <shell/system_theme.h>
+@@ -71,6 +73,9 @@ typedef struct SettingsBluetoothData {
+ 
+   char header_buffer[HEADER_BUFFER_SIZE];
+   ToggleState toggle_state;
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  bool is_pairable;
++#endif
+ 
+   EventServiceInfo bt_airplane_event_info;
+   EventServiceInfo bt_connection_event_info;
+@@ -130,6 +135,12 @@ static void prv_add_ble_remote(const struct pbl_bt_bond_info *info, void *contex
+   remote->ble.identity = info->addr;
+   prv_copy_device_name_with_fallback(remote,
+                                      bt_bonding_get_peer_name(&info->addr, name) ? name : nullptr);
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  remote->is_second = bt_second_phone_is(&info->addr);
++  if (remote->is_second && !bt_link_get_second_name(&info->addr, name, sizeof(name))) {
++    pbl_i18n_get_with_buffer("Secondary Phone", remote->name, sizeof(remote->name));
++  }
++#endif
+ 
+   remote->ble.connected = bt_link_is_connected_to(&info->addr);
+ 
+@@ -256,6 +267,11 @@ static void draw_stored_remote_item(GContext *ctx, const Layer *cell_layer, uint
+ 
+   const char *connected_string =
+       connected ? pbl_i18n_get("Connected", data) : PBL_IF_RECT_ELSE("", nullptr);
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  if (remote->is_second && !bt_link_is_second_enabled()) {
++    connected_string = pbl_i18n_get("Off", data);
++  }
++#endif
+ 
+   // Add ellipsis if the name might have been cut off by the mobile
+   const char ellipsis[] = UTF8_ELLIPSIS_STRING;
+@@ -281,6 +297,15 @@ static int16_t prv_get_row_base_height(SettingsBluetoothData *data, uint16_t row
+ }
+ 
+ static const char *prv_get_hint(SettingsBluetoothData *data) {
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  if (list_count(data->remote_list_head) == 1U && !bt_ctl_is_airplane_mode_on() &&
++      bt_second_phone_is_on()) {
++    if (((StoredRemote *)data->remote_list_head)->is_second) {
++      return pbl_i18n_get("Stay here to pair your main phone.", data);
++    }
++    return pbl_i18n_get("Stay here to pair a second phone.", data);
++  }
++#endif
+   if (data->remote_list_head) {
+     return pbl_i18n_get("Forget this device to pair a new device.", data);
+   }
+@@ -450,6 +475,14 @@ static void prv_expand_cb(SettingsCallbacks *context) {
+   event_service_client_subscribe(&data->bt_pairing_event_info);
+   event_service_client_subscribe(&data->ble_device_name_updated_event_info);
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  // A second phone pairs from here
++  data->is_pairable = bt_second_phone_is_on();
++  if (data->is_pairable) {
++    bt_pairability_use();
++  }
++#endif
++
+   // Reload & redraw after pairing popup
+   app_focus_service_subscribe_handlers((AppFocusHandlers){.did_focus = prv_focus_handler});
+ }
+@@ -460,6 +493,11 @@ static void prv_expand_cb(SettingsCallbacks *context) {
+ static void prv_hide_cb(SettingsCallbacks *context) {
+   SettingsBluetoothData *data = (SettingsBluetoothData *)context;
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  if (data->is_pairable) {
++    bt_pairability_release();
++  }
++#endif
+   event_service_client_unsubscribe(&data->bt_airplane_event_info);
+   event_service_client_unsubscribe(&data->bt_connection_event_info);
+   event_service_client_unsubscribe(&data->bt_pairing_event_info);
+diff --git a/pebble/apps/system/settings/bluetooth.h b/pebble/apps/system/settings/bluetooth.h
+index 0d84c92c..e2218a68 100644
+--- a/pebble/apps/system/settings/bluetooth.h
++++ b/pebble/apps/system/settings/bluetooth.h
+@@ -20,6 +20,9 @@ typedef struct StoredRemote {
+   ListNode list_node;
+   char name[PBL_BT_DEVICE_NAME_BUFFER_SIZE];
+   StoredRemoteBLE ble;
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  bool is_second;
++#endif
+ } StoredRemote;
+ 
+ struct SettingsBluetoothData;
+diff --git a/pebble/apps/system/settings/remote.c b/pebble/apps/system/settings/remote.c
+index 0c74675b..b8446459 100644
+--- a/pebble/apps/system/settings/remote.c
++++ b/pebble/apps/system/settings/remote.c
+@@ -18,10 +18,14 @@
+ #include <applib/ui/text_layer.h>
+ #include <applib/ui/ui.h>
+ #include <kernel/ui/system_icons.h>
++#include <pebble/services/bluetooth/link.h>
+ #include <resource/resource_ids.auto.h>
+ 
+ enum {
+   RemoteMenuForget = 0,
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  RemoteMenuSecondToggle,
++#endif
+   RemoteMenu_Count
+ };
+ 
+@@ -75,6 +79,13 @@ static void prv_forget_item(ActionMenu *action_menu, const ActionMenuItem *item,
+   prv_show_dialog(context);
+ }
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++static void prv_second_toggle_item(ActionMenu *action_menu, const ActionMenuItem *item,
++                                   void *context) {
++  bt_link_set_second_enabled(!bt_link_is_second_enabled());
++}
++#endif
++
+ void settings_remote_menu_push(struct SettingsBluetoothData *bt_data, StoredRemote *stored_remote) {
+   SettingsRemoteData *data = app_malloc_check(sizeof(SettingsRemoteData));
+ 
+@@ -89,7 +100,12 @@ void settings_remote_menu_push(struct SettingsBluetoothData *bt_data, StoredRemo
+     .did_close = prv_remote_menu_cleanup,
+   };
+ 
+-  const size_t num_items = RemoteMenu_Count;
++  size_t num_items = RemoteMenu_Count;
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  if (!stored_remote->is_second) {
++    num_items--;
++  }
++#endif
+   ActionMenuLevel *level =
+       app_zalloc_check(sizeof(ActionMenuLevel) + num_items * sizeof(ActionMenuItem));
+   *level = (ActionMenuLevel){
+@@ -103,6 +119,17 @@ void settings_remote_menu_push(struct SettingsBluetoothData *bt_data, StoredRemo
+     .action_data = data,
+   };
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  if (stored_remote->is_second) {
++    level->items[RemoteMenuSecondToggle] = (ActionMenuItem){
++      .label = bt_link_is_second_enabled() ? pbl_i18n_get("Turn Off", data)
++                                           : pbl_i18n_get("Turn On", data),
++      .perform_action = prv_second_toggle_item,
++      .action_data = data,
++    };
++  }
++#endif
++
+   data->action_menu.root_level = level;
+   app_action_menu_open(&data->action_menu);
+ }
+diff --git a/pebble/apps/system/settings/system.c b/pebble/apps/system/settings/system.c
+index f2b2a8f7..80478743 100644
+--- a/pebble/apps/system/settings/system.c
++++ b/pebble/apps/system/settings/system.c
+@@ -39,6 +39,7 @@
+ #include <pebble/services/activity/activity.h>
+ #include <pebble/services/blob_db/api.h>
+ #include <pebble/services/bluetooth/local_id.h>
++#include <pebble/services/bluetooth/second_phone.h>
+ #include <pebble/services/light.h>
+ #include <pebble/services/stationary.h>
+ #include <pebble/services/time.h>
+@@ -78,6 +79,9 @@ enum {
+   DebuggingItemCompactSettingsDbs,
+ #if defined(CONFIG_HRM) && defined(CONFIG_DEMO_APP_SPO2_TEST)
+   DebuggingItemSpO2Test,
++#endif
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  DebuggingItemSecondPhone,
+ #endif
+   DebuggingItem_Count,
+ };
+@@ -150,6 +154,9 @@ typedef struct SettingsSystemData {
+   char als_threshold_buffer[16]; // Buffer for formatted ALS threshold
+   char als_status_buffer[64];    // Buffer for NumberWindow label with status
+   bool als_adjustment_active;    // Track if ALS adjustment is active
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  bool second_phone_on;
++#endif
+ } SettingsSystemData;
+ 
+ typedef enum {
+@@ -533,6 +540,9 @@ static const char *s_debugging_titles[DebuggingItem_Count] = {
+ #if defined(CONFIG_HRM) && defined(CONFIG_DEMO_APP_SPO2_TEST)
+   [DebuggingItemSpO2Test] = pbl_i18n_noop("SpO2 Test"),
+ #endif
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  [DebuggingItemSecondPhone] = pbl_i18n_noop("Second Phone"),
++#endif
+ };
+ 
+ static void prv_debugging_draw_row_callback(GContext *ctx, const Layer *cell_layer,
+@@ -577,6 +587,12 @@ static void prv_debugging_draw_row_callback(GContext *ctx, const Layer *cell_lay
+     subtitle_text =
+         pbl_i18n_get(s_sleep_algorithm_labels[activity_prefs_get_sleep_algorithm()], data);
+   }
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  else if (cell_index->row == DebuggingItemSecondPhone) {
++    subtitle_text =
++        data->second_phone_on ? pbl_i18n_get("Enabled", data) : pbl_i18n_get("Disabled", data);
++  }
++#endif
+   menu_cell_basic_draw(ctx, cell_layer, title, subtitle_text, nullptr);
+ }
+ 
+@@ -631,6 +647,12 @@ static void prv_debugging_select_callback(MenuLayer *menu_layer, MenuIndex *cell
+         .common.reason = APP_LAUNCH_USER,
+       });
+       break;
++#endif
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++    case DebuggingItemSecondPhone:
++      data->second_phone_on = !data->second_phone_on;
++      bt_second_phone_set_on(data->second_phone_on);
++      break;
+ #endif
+     default:
+       pbl_panic();
+@@ -676,6 +698,9 @@ static void prv_debugging_window_unload(Window *window) {
+ }
+ 
+ static void prv_debugging_window_push(SettingsSystemData *data) {
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  data->second_phone_on = bt_second_phone_is_on();
++#endif
+   window_init(&data->window, WINDOW_NAME("Debugging"));
+   window_set_user_data(&data->window, data);
+   window_set_window_handlers(&data->window, &(WindowHandlers){
+diff --git a/pebble/include/pebble/services/bluetooth/bt_settings.h b/pebble/include/pebble/services/bluetooth/bt_settings.h
+index c8bb1f8a..7ffaab86 100644
+--- a/pebble/include/pebble/services/bluetooth/bt_settings.h
++++ b/pebble/include/pebble/services/bluetooth/bt_settings.h
+@@ -5,6 +5,8 @@
+ 
+ #include <stdbool.h>
+ 
++#include <nimble/ble.h>
++
+ /**
+  * @defgroup services_bluetooth_bt_settings Bluetooth settings
+  * @ingroup services_bluetooth
+@@ -26,4 +28,24 @@ bool bt_settings_get_airplane_mode(void);
+  */
+ void bt_settings_set_airplane_mode(bool enable);
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++/** @brief Whether a second phone can be paired; @p fallback if that was never set. */
++bool bt_settings_get_second_phone_on(bool fallback);
++
++/** @brief Store whether a second phone can be paired. */
++void bt_settings_set_second_phone_on(bool on);
++
++/** @brief Get the identity address of the second phone; returns whether there is one. */
++bool bt_settings_get_second_phone_addr(ble_addr_t *addr);
++
++/** @brief Store the identity address of the second phone, NULL for none. */
++void bt_settings_set_second_phone_addr(const ble_addr_t *addr);
++
++/** @brief Whether the second phone may connect; true by default. */
++bool bt_settings_get_second_phone(void);
++
++/** @brief Store whether the second phone may connect. */
++void bt_settings_set_second_phone(bool enable);
++#endif
++
+ /** @} */
+diff --git a/pebble/include/pebble/services/bluetooth/gateway.h b/pebble/include/pebble/services/bluetooth/gateway.h
+index a852c3e6..21d1b105 100644
+--- a/pebble/include/pebble/services/bluetooth/gateway.h
++++ b/pebble/include/pebble/services/bluetooth/gateway.h
+@@ -33,4 +33,12 @@ void bt_gateway_disconnected(void);
+  */
+ void bt_gateway_rediscover(void);
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++/** @brief The second phone is there: takes the notifications of the iPhone from it. */
++void bt_gateway_second_connected(uint16_t conn_handle);
++
++/** @brief The second phone is gone. */
++void bt_gateway_second_disconnected(uint16_t conn_handle);
++#endif
++
+ /** @} */
+diff --git a/pebble/include/pebble/services/bluetooth/link.h b/pebble/include/pebble/services/bluetooth/link.h
+index 91d314e7..0b02b7ec 100644
+--- a/pebble/include/pebble/services/bluetooth/link.h
++++ b/pebble/include/pebble/services/bluetooth/link.h
+@@ -66,4 +66,21 @@ void bt_link_handle_bond_added(void);
+ /** @brief Tell that a bond was deleted: if it was the gateway's, the link is dropped. */
+ void bt_link_handle_bond_deleted(void);
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++/** @brief Whether a connection is the main phone's, rather than the second's. */
++bool bt_link_is_main(uint16_t conn_handle);
++
++/** @brief Name of the second phone, if it was read since the watch started. */
++bool bt_link_get_second_name(const ble_addr_t *identity, char *name, size_t size);
++
++/** @brief Bring the links in line with the second phone having been turned on or off. */
++void bt_link_handle_second_phone_changed(void);
++
++/** @brief Whether the second phone may connect. */
++bool bt_link_is_second_enabled(void);
++
++/** @brief Let the second phone connect, or keep it out. Persistent. */
++void bt_link_set_second_enabled(bool enable);
++#endif
++
+ /** @} */
+diff --git a/pebble/include/pebble/services/bluetooth/second_phone.h b/pebble/include/pebble/services/bluetooth/second_phone.h
+new file mode 100644
+index 00000000..aaf2a185
+--- /dev/null
++++ b/pebble/include/pebble/services/bluetooth/second_phone.h
+@@ -0,0 +1,46 @@
++/* SPDX-FileCopyrightText: 2026 Core Devices LLC */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <stdbool.h>
++
++#include <nimble/ble.h>
++
++/**
++ * @defgroup services_bluetooth_second_phone Second phone
++ * @ingroup services_bluetooth
++ * @brief Which of two phones is the second one, that only gives its notifications.
++ *
++ * The first phone paired is the main one, any paired next to it the second. The second phone is
++ * remembered: it stays the second when the main phone is forgotten, and the next phone paired is
++ * the main one. Off, the default, there is one phone.
++ * @{
++ */
++
++/** @brief Load the roles, once the bonds are there. */
++void bt_second_phone_init(void);
++
++/** @brief Whether a second phone can be paired. */
++bool bt_second_phone_is_on(void);
++
++/**
++ * @brief Turn the second phone on or off. Persistent.
++ *
++ * Off unpairs the second phone, unless it is the only one: that is then the main phone.
++ */
++void bt_second_phone_set_on(bool on);
++
++/** @brief Whether a phone is the second one or, not paired yet, would be. */
++bool bt_second_phone_is(const ble_addr_t *identity);
++
++/** @brief Whether a bond is of neither the main nor the second phone. */
++bool bt_second_phone_is_stray(const ble_addr_t *identity);
++
++/** @brief Give a phone just paired its role. */
++void bt_second_phone_handle_bond_added(const ble_addr_t *identity);
++
++/** @brief Forget the role of a phone just unpaired. */
++void bt_second_phone_handle_bond_deleted(const ble_addr_t *identity);
++
++/** @} */
+diff --git a/pebble/services/bluetooth/CMakeLists.txt b/pebble/services/bluetooth/CMakeLists.txt
+index 5fc148bb..4a6e3ab1 100644
+--- a/pebble/services/bluetooth/CMakeLists.txt
++++ b/pebble/services/bluetooth/CMakeLists.txt
+@@ -16,4 +16,5 @@ pbl_library()
+ pbl_library_sources(${sources})
+ pbl_library_sources_ifdef(CONFIG_BT_SERVICE_BAS battery_level.c)
+ pbl_library_sources_ifdef(CONFIG_SETTINGS bt_settings.c)
++pbl_library_sources_ifdef(CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE second_phone.c)
+ pbl_library_sources_ifdef(CONFIG_SHELL shell.c)
+diff --git a/pebble/services/bluetooth/Kconfig b/pebble/services/bluetooth/Kconfig
+index 6da04777..7baa3761 100644
+--- a/pebble/services/bluetooth/Kconfig
++++ b/pebble/services/bluetooth/Kconfig
+@@ -43,6 +43,16 @@ config SERVICE_BLUETOOTH_ADV_RECONNECT
+       discovery. Without it, only discovery is advertised, so that a phone
+       can always find and pair the device, bonded or not.
+ 
++config SERVICE_BLUETOOTH_SECOND_PHONE
++    bool "Second phone, for its notifications"
++    depends on BT_ANCS_CLIENT
++    depends on SETTINGS
++    help
++      Allow, from a switch in the debugging settings that is off by default,
++      to stay paired and connected with two phones. The first one paired is the
++      main phone, which works as it would alone. The second one, an iPhone,
++      only gives its notifications (ANCS): it gets no Pebble protocol session.
++
+ module = SERVICE_BLUETOOTH
+ module-str = Bluetooth
+ source "subsys/logging/Kconfig.template.log_level"
+diff --git a/pebble/services/bluetooth/bonding.c b/pebble/services/bluetooth/bonding.c
+index f6b50bcb..9fd39ec4 100644
+--- a/pebble/services/bluetooth/bonding.c
++++ b/pebble/services/bluetooth/bonding.c
+@@ -16,6 +16,7 @@
+ #include <pebble/services/bluetooth/bonding.h>
+ #include <pebble/services/bluetooth/link.h>
+ #include <pebble/services/bluetooth/pairability.h>
++#include <pebble/services/bluetooth/second_phone.h>
+ #include <syscfg/syscfg.h>
+ 
+ PBL_LOG_MODULE_DECLARE(service_bluetooth, CONFIG_SERVICE_BLUETOOTH_LOG_LEVEL);
+@@ -35,24 +36,18 @@ struct others {
+ static void prv_collect_others_cb(const struct pbl_bt_bond_info *info, void *user_data) {
+   struct others *others = user_data;
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  if (bt_second_phone_is_on() && !bt_second_phone_is_stray(&info->addr)) {
++    return;
++  }
++#endif
++
+   if (others->count < PBL_ARRAY_SIZE(others->addrs) &&
+       ble_addr_cmp(&info->addr, others->keep) != 0) {
+     others->addrs[others->count++] = info->addr;
+   }
+ }
+ 
+-static void prv_delete_others(const ble_addr_t *keep) {
+-  struct others others = {
+-    .keep = keep,
+-  };
+-
+-  pbl_bt_foreach_bond(prv_collect_others_cb, &others);
+-
+-  for (size_t i = 0U; i < others.count; i++) {
+-    (void)pbl_bt_unpair(&others.addrs[i]);
+-  }
+-}
+-
+ struct first_bond {
+   ble_addr_t addr;
+   bool found;
+@@ -67,11 +62,27 @@ static void prv_first_bond_cb(const struct pbl_bt_bond_info *info, void *user_da
+   }
+ }
+ 
++static void prv_delete_others(const ble_addr_t *keep) {
++  struct others others = {
++    .keep = keep,
++  };
++
++  pbl_bt_foreach_bond(prv_collect_others_cb, &others);
++
++  for (size_t i = 0U; i < others.count; i++) {
++    (void)pbl_bt_unpair(&others.addrs[i]);
++  }
++}
++
+ // The stack's store shares its bond with the PRF store: that is the one kept.
+ void bt_bonding_init(void) {
+   struct first_bond first = {};
+   struct pbl_bt_bond_keys keys;
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  bt_second_phone_init();
++#endif
++
+   if (prv_get_prf_pairing(&keys, nullptr) && pbl_bt_bond_get(&keys.peer.peer_addr, nullptr) == 0) {
+     prv_delete_others(&keys.peer.peer_addr);
+     return;
+@@ -108,6 +119,12 @@ int bt_bonding_get_root_keys(uint8_t keys[][PBL_BT_PRF_STORE_KEY_SIZE]) {
+ bool bt_bonding_get_peer_name(const ble_addr_t *addr, char *name) {
+   struct pbl_bt_bond_keys stored;
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  if (bt_link_get_second_name(addr, name, PBL_BT_DEVICE_NAME_BUFFER_SIZE)) {
++    return true;
++  }
++#endif
++
+   return prv_get_prf_pairing(&stored, name) && ble_addr_cmp(&stored.peer.peer_addr, addr) == 0 &&
+          name[0] != '\0';
+ }
+@@ -126,6 +143,9 @@ void bt_bonding_set_peer_name(const ble_addr_t *addr, const char *name) {
+ }
+ 
+ static void prv_bond_added(const struct pbl_bt_bond_info *info) {
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  bt_second_phone_handle_bond_added(&info->addr);
++#endif
+   prv_delete_others(&info->addr);
+ 
+   if (!bt_ctl_is_bluetooth_running()) {
+@@ -143,6 +163,10 @@ static void prv_bond_deleted(const ble_addr_t *addr) {
+     return;
+   }
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  bt_second_phone_handle_bond_deleted(addr);
++#endif
++
+   if (!bt_ctl_is_bluetooth_running()) {
+     return;
+   }
+diff --git a/pebble/services/bluetooth/bt_settings.c b/pebble/services/bluetooth/bt_settings.c
+index f8a44703..b82958c9 100644
+--- a/pebble/services/bluetooth/bt_settings.c
++++ b/pebble/services/bluetooth/bt_settings.c
+@@ -21,27 +21,37 @@ PBL_LOG_MODULE_DECLARE(service_bluetooth, CONFIG_SERVICE_BLUETOOTH_LOG_LEVEL);
+ #define LEGACY_FILE_SIZE PBL_KIB(4)
+ 
+ static const char s_key_airplane[] = "airplane";
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++static const char s_key_second_on[] = "second_on";
++static const char s_key_second_off[] = "second_off";
++static const char s_key_second_addr[] = "second_addr";
++#endif
+ // With its terminator.
+ static const char s_legacy_key_airplane[] = "AIRPLANE_MODE";
+ 
+ static PBL_MUTEX_DEFINE(s_mutex);
+ 
+ // s_mutex must be held.
+-static void prv_set(uint8_t value) {
++static void prv_set_key(const char *key, const void *value, size_t len) {
+   struct pbl_settings_file file;
+   int ret;
+ 
+   ret = pbl_settings_open(&file, FILE_NAME, FILE_SIZE);
+   if (ret == 0) {
+-    ret = pbl_settings_set(&file, s_key_airplane, strlen(s_key_airplane), &value, sizeof(value));
++    ret = pbl_settings_set(&file, key, strlen(key), value, len);
+     pbl_settings_close(&file);
+   }
+ 
+   if (ret != 0) {
+-    PBL_LOG_ERR("Could not store the airplane mode (%d)", ret);
++    PBL_LOG_ERR("Could not store %s (%d)", key, ret);
+   }
+ }
+ 
++// s_mutex must be held.
++static void prv_set(uint8_t value) {
++  prv_set_key(s_key_airplane, &value, sizeof(value));
++}
++
+ // The setting was kept with the bondings, which the Bluetooth stack stores now. s_mutex must be
+ // held.
+ static void prv_migrate(void) {
+@@ -96,3 +106,64 @@ void bt_settings_set_airplane_mode(bool enable) {
+   prv_set(enable);
+   pbl_mutex_unlock(&s_mutex);
+ }
++
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++// Returns whether a value of that length was there.
++static bool prv_get(const char *key, void *value, size_t len) {
++  struct pbl_settings_file file;
++  bool found = false;
++
++  pbl_mutex_lock(&s_mutex, PBL_FOREVER);
++  if (pbl_settings_open(&file, FILE_NAME, FILE_SIZE) == 0) {
++    found = (size_t)pbl_settings_get_len(&file, key, strlen(key)) == len &&
++            pbl_settings_get(&file, key, strlen(key), value, len) == 0;
++    pbl_settings_close(&file);
++  }
++  pbl_mutex_unlock(&s_mutex);
++
++  return found;
++}
++
++bool bt_settings_get_second_phone(void) {
++  uint8_t off;
++
++  return !prv_get(s_key_second_off, &off, sizeof(off)) || off == 0U;
++}
++
++void bt_settings_set_second_phone(bool enable) {
++  const uint8_t off = enable ? 0U : 1U;
++
++  pbl_mutex_lock(&s_mutex, PBL_FOREVER);
++  prv_set_key(s_key_second_off, &off, sizeof(off));
++  pbl_mutex_unlock(&s_mutex);
++}
++
++bool bt_settings_get_second_phone_on(bool fallback) {
++  uint8_t on;
++
++  return prv_get(s_key_second_on, &on, sizeof(on)) ? on == 1U : fallback;
++}
++
++void bt_settings_set_second_phone_on(bool on) {
++  const uint8_t value = on;
++
++  pbl_mutex_lock(&s_mutex, PBL_FOREVER);
++  prv_set_key(s_key_second_on, &value, sizeof(value));
++  pbl_mutex_unlock(&s_mutex);
++}
++
++bool bt_settings_get_second_phone_addr(ble_addr_t *addr) {
++  static const ble_addr_t s_none;
++
++  return prv_get(s_key_second_addr, addr, sizeof(*addr)) &&
++         memcmp(addr, &s_none, sizeof(*addr)) != 0;
++}
++
++void bt_settings_set_second_phone_addr(const ble_addr_t *addr) {
++  const ble_addr_t value = (addr != nullptr) ? *addr : (ble_addr_t){};
++
++  pbl_mutex_lock(&s_mutex, PBL_FOREVER);
++  prv_set_key(s_key_second_addr, &value, sizeof(value));
++  pbl_mutex_unlock(&s_mutex);
++}
++#endif
+diff --git a/pebble/services/bluetooth/gateway.c b/pebble/services/bluetooth/gateway.c
+index 3d27bc97..1f1187fa 100644
+--- a/pebble/services/bluetooth/gateway.c
++++ b/pebble/services/bluetooth/gateway.c
+@@ -7,8 +7,10 @@
+ #include <pbl/logging/logging.h>
+ #include <pbl/pp/transports/gatt.h>
+ 
++#include <host/ble_hs.h>
+ #include <pebble/services/bluetooth/advertising.h>
+ #include <pebble/services/bluetooth/gateway.h>
++#include <pebble/services/bluetooth/link.h>
+ #if defined(CONFIG_BT_AMS_CLIENT)
+ #include <pebble/services/music_ams.h>
+ #endif
+@@ -34,6 +36,12 @@ PBL_BT_SERVICE_CHANGED_CLIENT_DEFINE(s_service_changed);
+ static uint32_t s_generation;
+ static struct pbl_bt_responsiveness_req s_response_time_req;
+ static bool s_is_connected;
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++static struct pbl_bt_responsiveness_req s_second_response_time_req;
++/* The phone the ANCS client is with, and which of the two it is. KernelMain only. */
++static uint16_t s_ancs_conn_handle = BLE_HS_CONN_HANDLE_NONE;
++static bool s_ancs_is_second;
++#endif
+ 
+ static void prv_services_changed_kernel_main_cb(void *data) {
+   if (!s_is_connected || (uintptr_t)data != s_generation) {
+@@ -86,7 +94,13 @@ static void prv_connected_kernel_main_cb(void *data) {
+   if (rc != 0) {
+     PBL_LOG_ERR("Could not look for Service Changed (%d)", rc);
+   }
+-#if defined(CONFIG_BT_ANCS_CLIENT)
++#if defined(CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE)
++  if (s_ancs_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
++    s_ancs_conn_handle = conn_handle;
++    s_ancs_is_second = false;
++    ancs_create(conn_handle);
++  }
++#elif defined(CONFIG_BT_ANCS_CLIENT)
+   ancs_create(conn_handle);
+ #endif
+ #if defined(CONFIG_BT_AMS_CLIENT)
+@@ -105,11 +119,51 @@ static void prv_disconnected_kernel_main_cb(void *data) {
+ #if defined(CONFIG_BT_AMS_CLIENT)
+   ams_destroy();
+ #endif
+-#if defined(CONFIG_BT_ANCS_CLIENT)
++#if defined(CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE)
++  if (!s_ancs_is_second) {
++    s_ancs_conn_handle = BLE_HS_CONN_HANDLE_NONE;
++    ancs_destroy();
++  }
++#elif defined(CONFIG_BT_ANCS_CLIENT)
+   ancs_destroy();
+ #endif
+ }
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++static void prv_second_connected_kernel_main_cb(void *data) {
++  const uint16_t conn_handle = (uint16_t)(uintptr_t)data;
++
++  PBL_LOG_INFO("Second phone: looking for its notifications (handle %u)", conn_handle);
++
++  pbl_bt_responsiveness_request(conn_handle, &s_second_response_time_req, PBL_BT_RESPONSE_TIME_MIN,
++                                DISCOVERY_RESPONSE_TIME_SECS);
++
++  /* There is one ANCS client: it leaves the main phone. */
++  ancs_destroy();
++  s_ancs_conn_handle = conn_handle;
++  s_ancs_is_second = true;
++  ancs_create(conn_handle);
++}
++
++static void prv_second_disconnected_kernel_main_cb(void *data) {
++  if (!s_ancs_is_second || s_ancs_conn_handle != (uint16_t)(uintptr_t)data) {
++    return;
++  }
++
++  s_ancs_conn_handle = BLE_HS_CONN_HANDLE_NONE;
++  s_ancs_is_second = false;
++  ancs_destroy();
++}
++
++void bt_gateway_second_connected(uint16_t conn_handle) {
++  launcher_task_add_callback(prv_second_connected_kernel_main_cb, (void *)(uintptr_t)conn_handle);
++}
++
++void bt_gateway_second_disconnected(uint16_t conn_handle) {
++  launcher_task_add_callback(prv_second_disconnected_kernel_main_cb, (void *)(uintptr_t)conn_handle);
++}
++#endif
++
+ void bt_gateway_connected(uint16_t conn_handle) {
+   launcher_task_add_callback(prv_connected_kernel_main_cb, (void *)(uintptr_t)conn_handle);
+ }
+@@ -124,6 +178,9 @@ void bt_gateway_init(void) {
+   const struct pbl_pp_gatt_config config = {
+     .serial_number = mfg_get_serial_number(),
+     .set_responsiveness = pbl_bt_responsiveness_request,
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++    .accepts = bt_link_is_main,
++#endif
+   };
+ 
+   pbl_pp_gatt_configure(&config);
+diff --git a/pebble/services/bluetooth/link.c b/pebble/services/bluetooth/link.c
+index 9ae9163c..5fef62e5 100644
+--- a/pebble/services/bluetooth/link.c
++++ b/pebble/services/bluetooth/link.c
+@@ -4,6 +4,7 @@
+ #include <string.h>
+ 
+ #include <pbl/analytics/analytics.h>
++#include <pbl/bluetooth/adv.h>
+ #include <pbl/bluetooth/bond.h>
+ #include <pbl/bluetooth/clients/gap.h>
+ #include <pbl/bluetooth/gap.h>
+@@ -16,8 +17,10 @@
+ #include <kernel/events.h>
+ #include <pebble/services/bluetooth/advertising.h>
+ #include <pebble/services/bluetooth/bonding.h>
++#include <pebble/services/bluetooth/bt_settings.h>
+ #include <pebble/services/bluetooth/gateway.h>
+ #include <pebble/services/bluetooth/link.h>
++#include <pebble/services/bluetooth/second_phone.h>
+ 
+ PBL_LOG_MODULE_DECLARE(service_bluetooth, CONFIG_SERVICE_BLUETOOTH_LOG_LEVEL);
+ 
+@@ -27,6 +30,22 @@ static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+ static bool s_is_gateway;
+ static char s_peer_name[PBL_BT_DEVICE_NAME_BUFFER_SIZE];
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++/* The second phone, next to the main one above. */
++static uint16_t s_second_conn_handle = BLE_HS_CONN_HANDLE_NONE;
++static bool s_second_is_ready;
++static bool s_second_enabled = true;
++/* Kept while it is away. */
++static char s_second_name[PBL_BT_DEVICE_NAME_BUFFER_SIZE];
++static ble_addr_t s_second_name_addr;
++
++/* iOS refuses to tell its name while the encryption is being set up. */
++#define SECOND_NAME_DELAY_S 5
++
++static void prv_second_name_work_fn(struct pbl_work *work);
++static PBL_DELAYED_WORK_DEFINE(s_second_name_work, prv_second_name_work_fn);
++#endif
++
+ /* Only used by the Settings and recovery UIs, to refresh. */
+ static void prv_put_connection_event(bool connected) {
+   PebbleEvent event = {
+@@ -104,10 +123,231 @@ static void prv_update_gateway(void) {
+     return;
+   }
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  /* It is dropped once its bond is handled. */
++  if (bt_second_phone_is(&desc.peer_id_addr)) {
++    return;
++  }
++#endif
++
+   s_is_gateway = true;
+   bt_gateway_connected(s_conn_handle);
+ }
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++/* The Settings refresh on it. */
++static void prv_put_second_changed(void) {
++  PebbleEvent event = {
++    .type = PEBBLE_BLE_DEVICE_NAME_UPDATED_EVENT,
++  };
++
++  event_put(&event);
++}
++
++static void prv_second_name_cb(uint16_t conn_handle, const char *name) {
++  struct ble_gap_conn_desc desc;
++  bool changed = false;
++
++  if (name[0] == '\0' || ble_gap_conn_find(conn_handle, &desc) != 0) {
++    return;
++  }
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  if (conn_handle == s_second_conn_handle &&
++      (ble_addr_cmp(&s_second_name_addr, &desc.peer_id_addr) != 0 ||
++       strcmp(s_second_name, name) != 0)) {
++    strncpy(s_second_name, name, sizeof(s_second_name) - 1);
++    s_second_name_addr = desc.peer_id_addr;
++    changed = true;
++  }
++  pbl_mutex_unlock(&s_lock);
++
++  if (changed) {
++    prv_put_second_changed();
++  }
++}
++
++static void prv_second_read_name(void) {
++  uint16_t conn_handle;
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  conn_handle = s_second_is_ready ? s_second_conn_handle : BLE_HS_CONN_HANDLE_NONE;
++  pbl_mutex_unlock(&s_lock);
++
++  if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
++    pbl_bt_gapc_read_name(conn_handle, prv_second_name_cb);
++  }
++}
++
++static void prv_second_name_work_fn(struct pbl_work *work) {
++  prv_second_read_name();
++}
++
++static void prv_update_second(void) {
++  struct ble_gap_conn_desc desc;
++  uint16_t conn_handle;
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  conn_handle = s_second_conn_handle;
++  if (s_second_is_ready || ble_gap_conn_find(conn_handle, &desc) != 0 ||
++      !desc.sec_state.encrypted || !prv_is_bonded(&desc) ||
++      !bt_second_phone_is(&desc.peer_id_addr)) {
++    pbl_mutex_unlock(&s_lock);
++    return;
++  }
++  s_second_is_ready = true;
++  bt_gateway_second_connected(conn_handle);
++  pbl_mutex_unlock(&s_lock);
++
++  prv_put_second_changed();
++  pbl_delayed_work_reschedule(&pbl_sys_workq, &s_second_name_work,
++                              PBL_MSEC(SECOND_NAME_DELAY_S * 1000U));
++}
++
++static bool prv_second_handle_connect(const struct ble_gap_conn_desc *desc) {
++  const bool is_on = bt_second_phone_is_on();
++  const bool is_second = bt_second_phone_is(&desc->peer_id_addr);
++  bool is_taken;
++
++  if (is_on || bt_link_is_connected()) {
++    pbl_mutex_lock(&s_lock, PBL_FOREVER);
++    is_taken = (is_second ? s_second_conn_handle : s_conn_handle) != BLE_HS_CONN_HANDLE_NONE;
++    pbl_mutex_unlock(&s_lock);
++    if (is_taken) {
++      PBL_LOG_INFO("Another phone is connected already: dropping this one");
++      (void)ble_gap_terminate(desc->conn_handle, BLE_ERR_REM_USER_CONN_TERM);
++      return true;
++    }
++  }
++
++  if (!is_second) {
++    return false;
++  }
++
++  /* One that is not paired yet may, which turns the second phone on. */
++  if (!bt_link_is_second_enabled() && prv_is_bonded(desc)) {
++    PBL_LOG_INFO("Second phone is off: dropping it");
++    (void)ble_gap_terminate(desc->conn_handle, BLE_ERR_REM_USER_CONN_TERM);
++    return true;
++  }
++
++  PBL_LOG_INFO("Second phone connected: handle %u", desc->conn_handle);
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  s_second_conn_handle = desc->conn_handle;
++  s_second_is_ready = false;
++  pbl_mutex_unlock(&s_lock);
++
++  return true;
++}
++
++static void prv_second_handle_disconnect(const struct ble_gap_event *event) {
++  const uint16_t conn_handle = event->disconnect.conn.conn_handle;
++  bool was_ready;
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  if (conn_handle != s_second_conn_handle) {
++    pbl_mutex_unlock(&s_lock);
++    return;
++  }
++  was_ready = s_second_is_ready;
++  s_second_conn_handle = BLE_HS_CONN_HANDLE_NONE;
++  s_second_is_ready = false;
++  pbl_mutex_unlock(&s_lock);
++
++  PBL_LOG_INFO("Second phone disconnected: handle %u, reason 0x%02x", conn_handle,
++               (uint8_t)event->disconnect.reason);
++  if (was_ready) {
++    bt_gateway_second_disconnected(conn_handle);
++  }
++  prv_put_second_changed();
++}
++
++bool bt_link_is_main(uint16_t conn_handle) {
++  return conn_handle == bt_link_get_conn_handle();
++}
++
++static bool prv_second_is_connected_to(const ble_addr_t *identity) {
++  struct ble_gap_conn_desc desc;
++  uint16_t conn_handle;
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  conn_handle = s_second_conn_handle;
++  pbl_mutex_unlock(&s_lock);
++
++  return ble_gap_conn_find(conn_handle, &desc) == 0 &&
++         ble_addr_cmp(&desc.peer_id_addr, identity) == 0;
++}
++
++bool bt_link_get_second_name(const ble_addr_t *identity, char *name, size_t size) {
++  bool found;
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  found = s_second_name[0] != '\0' && ble_addr_cmp(&s_second_name_addr, identity) == 0;
++  if (found) {
++    strncpy(name, s_second_name, size);
++    name[size - 1] = '\0';
++  }
++  pbl_mutex_unlock(&s_lock);
++
++  return found;
++}
++
++bool bt_link_is_second_enabled(void) {
++  bool enabled;
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  enabled = s_second_enabled;
++  pbl_mutex_unlock(&s_lock);
++
++  return enabled;
++}
++
++/* Without a second phone the watch is off air once connected, as it would without this feature. */
++static void prv_update_adv_limits(void) {
++  const bool is_on = bt_second_phone_is_on();
++
++  pbl_bt_adv_set_max_conns(is_on ? 2U : 1U);
++  pbl_bt_adv_set_max_peers((is_on && bt_link_is_second_enabled()) ? SIZE_MAX : 1U);
++}
++
++void bt_link_handle_second_phone_changed(void) {
++  uint16_t conn_handle;
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  conn_handle = s_second_conn_handle;
++  pbl_mutex_unlock(&s_lock);
++
++  if (!bt_second_phone_is_on() && conn_handle != BLE_HS_CONN_HANDLE_NONE) {
++    (void)ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
++  }
++  prv_update_adv_limits();
++  prv_put_second_changed();
++}
++
++/* The setting goes to flash. */
++static void prv_set_second_enabled_cb(void *data) {
++  const bool enable = (bool)(uintptr_t)data;
++  uint16_t conn_handle;
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  s_second_enabled = enable;
++  conn_handle = s_second_conn_handle;
++  pbl_mutex_unlock(&s_lock);
++
++  bt_settings_set_second_phone(enable);
++  prv_update_adv_limits();
++  if (!enable && conn_handle != BLE_HS_CONN_HANDLE_NONE) {
++    (void)ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
++  }
++  prv_put_second_changed();
++}
++
++void bt_link_set_second_enabled(bool enable) {
++  (void)pbl_sys_work_call(prv_set_second_enabled_cb, (void *)(uintptr_t)enable);
++}
++#endif
++
+ static void prv_handle_connect(const struct ble_gap_event *event) {
+   struct ble_gap_conn_desc desc;
+ 
+@@ -115,6 +355,12 @@ static void prv_handle_connect(const struct ble_gap_event *event) {
+     return;
+   }
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  if (prv_second_handle_connect(&desc)) {
++    return;
++  }
++#endif
++
+   PBL_LOG_INFO("Connected: handle %u, interval %u, latency %u, timeout %u", desc.conn_handle,
+                desc.conn_itvl, desc.conn_latency, desc.supervision_timeout);
+ 
+@@ -133,6 +379,10 @@ static void prv_handle_disconnect(const struct ble_gap_event *event) {
+   const uint8_t reason = (uint8_t)event->disconnect.reason;
+   bool was_gateway;
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  prv_second_handle_disconnect(event);
++#endif
++
+   pbl_mutex_lock(&s_lock, PBL_FOREVER);
+   if (event->disconnect.conn.conn_handle != s_conn_handle) {
+     pbl_mutex_unlock(&s_lock);
+@@ -166,6 +416,9 @@ static void prv_handle_enc_change(const struct ble_gap_event *event) {
+     prv_update_gateway();
+   }
+   pbl_mutex_unlock(&s_lock);
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  prv_update_second();
++#endif
+ }
+ 
+ static void prv_handle_conn_update(const struct ble_gap_event *event) {
+@@ -183,6 +436,11 @@ static void prv_handle_conn_update(const struct ble_gap_event *event) {
+ 
+   PBL_LOG_INFO("Connection parameters: interval %u, latency %u, timeout %u", desc.conn_itvl,
+                desc.conn_latency, desc.supervision_timeout);
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  if (!bt_link_is_main(desc.conn_handle)) {
++    return;
++  }
++#endif
+   prv_start_interval_timers(&desc);
+   PBL_ANALYTICS_ADD(ble_conn_param_update_count, 1);
+ }
+@@ -209,11 +467,22 @@ static int prv_gap_event(struct ble_gap_event *event, void *arg) {
+ }
+ 
+ void bt_link_init(void) {
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  const bool second_enabled = bt_settings_get_second_phone();
++#endif
+   pbl_mutex_lock(&s_lock, PBL_FOREVER);
+   s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+   s_is_gateway = false;
+   s_peer_name[0] = '\0';
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  s_second_conn_handle = BLE_HS_CONN_HANDLE_NONE;
++  s_second_is_ready = false;
++  s_second_enabled = second_enabled;
++#endif
+   pbl_mutex_unlock(&s_lock);
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  prv_update_adv_limits();
++#endif
+ 
+   /* Listeners outlive the stack: a second registration is refused. */
+   (void)ble_gap_event_listener_register(&s_listener, prv_gap_event, nullptr);
+@@ -238,6 +507,21 @@ void bt_link_deinit(void) {
+   if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+     (void)ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+   }
++
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  conn_handle = s_second_conn_handle;
++  was_gateway = s_second_is_ready;
++  s_second_is_ready = false;
++  pbl_mutex_unlock(&s_lock);
++
++  if (was_gateway) {
++    bt_gateway_second_disconnected(conn_handle);
++  }
++  if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
++    (void)ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
++  }
++#endif
+ }
+ 
+ uint16_t bt_link_get_conn_handle(void) {
+@@ -257,6 +541,12 @@ bool bt_link_is_connected(void) {
+ bool bt_link_is_connected_to(const ble_addr_t *identity) {
+   struct ble_gap_conn_desc desc;
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  if (prv_second_is_connected_to(identity)) {
++    return true;
++  }
++#endif
++
+   return ble_gap_conn_find(bt_link_get_conn_handle(), &desc) == 0 &&
+          ble_addr_cmp(&desc.peer_id_addr, identity) == 0;
+ }
+@@ -300,6 +590,10 @@ void bt_link_read_peer_name(void) {
+   if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+     pbl_bt_gapc_read_name(conn_handle, prv_peer_name_cb);
+   }
++
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  prv_second_read_name();
++#endif
+ }
+ 
+ void bt_link_copy_peer_name(char *name, size_t size) {
+@@ -309,11 +603,52 @@ void bt_link_copy_peer_name(char *name, size_t size) {
+   pbl_mutex_unlock(&s_lock);
+ }
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++/* A phone that was not recognized until it paired may have the link of the other: it comes back as
++ * what it is. */
++static void prv_drop_misplaced(void) {
++  uint16_t conn_handles[2];
++  struct ble_gap_conn_desc desc;
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  conn_handles[0] = s_conn_handle;
++  conn_handles[1] = s_second_conn_handle;
++  pbl_mutex_unlock(&s_lock);
++
++  for (size_t i = 0U; i < 2U; i++) {
++    if (ble_gap_conn_find(conn_handles[i], &desc) == 0 && prv_is_bonded(&desc) &&
++        bt_second_phone_is(&desc.peer_id_addr) != (i == 1U)) {
++      PBL_LOG_INFO("Phone connected as the other one: dropping it");
++      (void)ble_gap_terminate(conn_handles[i], BLE_ERR_REM_USER_CONN_TERM);
++    }
++  }
++}
++
++/* Pairing a second phone is to use it. */
++static void prv_second_bond_added(void) {
++  bool is_ready;
++
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  is_ready = s_second_is_ready;
++  pbl_mutex_unlock(&s_lock);
++
++  if (is_ready && !bt_link_is_second_enabled()) {
++    bt_link_set_second_enabled(true);
++  }
++}
++#endif
++
+ void bt_link_handle_bond_added(void) {
+   pbl_mutex_lock(&s_lock, PBL_FOREVER);
+   prv_update_gateway();
+   pbl_mutex_unlock(&s_lock);
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  prv_drop_misplaced();
++  prv_update_second();
++  prv_second_bond_added();
++#endif
++
+   bt_link_read_peer_name();
+ }
+ 
+@@ -333,4 +668,18 @@ void bt_link_handle_bond_deleted(void) {
+   if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+     (void)ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+   }
++
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  conn_handle = s_second_conn_handle;
++  pbl_mutex_unlock(&s_lock);
++
++  /* Forgotten, or not paired yet and the main phone now that the other was forgotten. */
++  if (ble_gap_conn_find(conn_handle, &desc) == 0 && !bt_second_phone_is(&desc.peer_id_addr)) {
++    (void)ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
++  } else if (ble_gap_conn_find(conn_handle, &desc) == 0 && s_second_is_ready &&
++             !prv_is_bonded(&desc)) {
++    (void)ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
++  }
++#endif
+ }
+diff --git a/pebble/services/bluetooth/second_phone.c b/pebble/services/bluetooth/second_phone.c
+new file mode 100644
+index 00000000..343bd3e6
+--- /dev/null
++++ b/pebble/services/bluetooth/second_phone.c
+@@ -0,0 +1,187 @@
++/* SPDX-FileCopyrightText: 2026 Core Devices LLC */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <stdint.h>
++
++#include <pbl/bluetooth/bond.h>
++#include <pbl/bluetooth/prf_store.h>
++#include <pbl/kernel/mutex.h>
++#include <pbl/kernel/work.h>
++#include <pbl/logging/logging.h>
++
++#include <pebble/services/bluetooth/bt_settings.h>
++#include <pebble/services/bluetooth/link.h>
++#include <pebble/services/bluetooth/second_phone.h>
++
++PBL_LOG_MODULE_DECLARE(service_bluetooth, CONFIG_SERVICE_BLUETOOTH_LOG_LEVEL);
++
++struct role {
++  ble_addr_t addr;
++  bool valid;
++};
++
++static PBL_MUTEX_DEFINE(s_mutex);
++static bool s_on;
++static struct role s_second;
++/* The last one known, also while it is unpaired: it may be pairing again. */
++static struct role s_main;
++
++static bool prv_has(const struct role *role, const ble_addr_t *addr) {
++  return role->valid && ble_addr_cmp(&role->addr, addr) == 0;
++}
++
++struct find {
++  const ble_addr_t *except;
++  struct role first;
++};
++
++static void prv_find_cb(const struct pbl_bt_bond_info *info, void *user_data) {
++  struct find *find = user_data;
++
++  if (!find->first.valid && !prv_has(&s_second, &info->addr) &&
++      (find->except == nullptr || ble_addr_cmp(find->except, &info->addr) != 0)) {
++    find->first = (struct role){.addr = info->addr, .valid = true};
++  }
++}
++
++/* The first bond that is not of the second phone, nor of @p except. s_mutex must be held. */
++static struct role prv_find_main(const ble_addr_t *except) {
++  struct find find = {.except = except};
++
++  pbl_bt_foreach_bond(prv_find_cb, &find);
++
++  return find.first;
++}
++
++/* s_mutex must be held. */
++static bool prv_is(const ble_addr_t *identity) {
++  if (!s_on || prv_has(&s_main, identity)) {
++    return false;
++  }
++
++  return prv_has(&s_second, identity) || prv_find_main(identity).valid;
++}
++
++/* s_mutex must be held. */
++static void prv_set_second(const ble_addr_t *addr) {
++  s_second = (struct role){};
++  if (addr != nullptr) {
++    s_second = (struct role){.addr = *addr, .valid = true};
++  }
++  bt_settings_set_second_phone_addr(addr);
++}
++
++/* The recovery firmware is to know the main phone. s_mutex must be held. */
++static void prv_update_prf_store(void) {
++#ifdef CONFIG_NIMBLE_STORE_SETTINGS_PRF_MIRROR
++  pbl_bt_prf_store_set_second(s_on, s_second.valid ? &s_second.addr : nullptr);
++#endif
++}
++
++void bt_second_phone_init(void) {
++  pbl_mutex_lock(&s_mutex, PBL_FOREVER);
++  /* The builds that had no switch left two phones paired: keep them. */
++  s_on = bt_settings_get_second_phone_on(pbl_bt_bond_count() > 1);
++  s_second = (struct role){};
++  if (s_on) {
++    s_second.valid = bt_settings_get_second_phone_addr(&s_second.addr);
++    if (s_second.valid && pbl_bt_bond_get(&s_second.addr, nullptr) != 0) {
++      prv_set_second(nullptr);
++    }
++  }
++  s_main = prv_find_main(nullptr);
++  if (s_on && !s_second.valid && s_main.valid) {
++    const struct role second = prv_find_main(&s_main.addr);
++
++    if (second.valid) {
++      bt_settings_set_second_phone_on(true);
++      prv_set_second(&second.addr);
++    }
++  }
++  prv_update_prf_store();
++  pbl_mutex_unlock(&s_mutex);
++}
++
++bool bt_second_phone_is_on(void) {
++  bool on;
++
++  pbl_mutex_lock(&s_mutex, PBL_FOREVER);
++  on = s_on;
++  pbl_mutex_unlock(&s_mutex);
++
++  return on;
++}
++
++bool bt_second_phone_is(const ble_addr_t *identity) {
++  bool is_second;
++
++  pbl_mutex_lock(&s_mutex, PBL_FOREVER);
++  is_second = prv_is(identity);
++  pbl_mutex_unlock(&s_mutex);
++
++  return is_second;
++}
++
++bool bt_second_phone_is_stray(const ble_addr_t *identity) {
++  bool is_stray;
++
++  pbl_mutex_lock(&s_mutex, PBL_FOREVER);
++  is_stray = !prv_has(&s_main, identity) && !prv_has(&s_second, identity);
++  pbl_mutex_unlock(&s_mutex);
++
++  return is_stray;
++}
++
++void bt_second_phone_handle_bond_added(const ble_addr_t *identity) {
++  pbl_mutex_lock(&s_mutex, PBL_FOREVER);
++  if (!prv_is(identity)) {
++    s_main = (struct role){.addr = *identity, .valid = true};
++  } else if (!prv_has(&s_second, identity)) {
++    PBL_LOG_INFO("Paired the second phone");
++    prv_set_second(identity);
++  }
++  prv_update_prf_store();
++  pbl_mutex_unlock(&s_mutex);
++}
++
++void bt_second_phone_handle_bond_deleted(const ble_addr_t *identity) {
++  pbl_mutex_lock(&s_mutex, PBL_FOREVER);
++  if (prv_has(&s_second, identity)) {
++    prv_set_second(nullptr);
++    prv_update_prf_store();
++  }
++  pbl_mutex_unlock(&s_mutex);
++}
++
++static void prv_set_on_cb(void *data) {
++  const bool on = (bool)(uintptr_t)data;
++  struct role unpair = {};
++
++  pbl_mutex_lock(&s_mutex, PBL_FOREVER);
++  if (on == s_on) {
++    pbl_mutex_unlock(&s_mutex);
++    return;
++  }
++
++  if (!on && prv_find_main(nullptr).valid) {
++    unpair = s_second;
++  }
++  s_on = on;
++  bt_settings_set_second_phone_on(on);
++  prv_set_second(nullptr);
++  if (!unpair.valid) {
++    s_main = prv_find_main(nullptr);
++  }
++  prv_update_prf_store();
++  pbl_mutex_unlock(&s_mutex);
++
++  if (unpair.valid) {
++    (void)pbl_bt_unpair(&unpair.addr);
++  }
++  bt_link_handle_second_phone_changed();
++}
++
++void bt_second_phone_set_on(bool on) {
++  /* The setting goes to flash. */
++  (void)pbl_sys_work_call(prv_set_on_cb, (void *)(uintptr_t)on);
++}
+diff --git a/pebble/services/bluetooth/shell.c b/pebble/services/bluetooth/shell.c
+index 7e38c8bd..3c0c3219 100644
+--- a/pebble/services/bluetooth/shell.c
++++ b/pebble/services/bluetooth/shell.c
+@@ -16,6 +16,7 @@
+ #include <pebble/services/bluetooth/bonding.h>
+ #include <pebble/services/bluetooth/link.h>
+ #include <pebble/services/bluetooth/local_id.h>
++#include <pebble/services/bluetooth/second_phone.h>
+ 
+ #ifdef CONFIG_RECOVERY_FW
+ extern void factory_reset_set_reason_and_reset(void);
+@@ -42,6 +43,25 @@ static int prv_cmd_name(const struct pbl_shell *sh, size_t argc, char **argv) {
+ PBL_SHELL_SUBCMD_ADD(sub_pebble_bt, name, nullptr, "Set the device name <name>", prv_cmd_name, 2,
+                      0);
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++static void prv_print_second(const struct pbl_bt_bond_info *info, void *user_data) {
++  const struct pbl_shell *sh = user_data;
++  char name[PBL_BT_DEVICE_NAME_BUFFER_SIZE];
++
++  if (!bt_second_phone_is(&info->addr)) {
++    return;
++  }
++
++  pbl_shell_print(sh, "Second: %s",
++                  !bt_link_is_second_enabled()               ? "off"
++                  : bt_link_is_connected_to(&info->addr) ? "connected"
++                                                         : "away");
++  if (bt_link_get_second_name(&info->addr, name, sizeof(name))) {
++    pbl_shell_print(sh, "Second device: %s", name);
++  }
++}
++#endif
++
+ static int prv_cmd_status(const struct pbl_shell *sh, size_t argc, char **argv) {
+   char name[PBL_BT_DEVICE_NAME_BUFFER_SIZE];
+   const bool connected = bt_link_is_connected();
+@@ -53,10 +73,24 @@ static int prv_cmd_status(const struct pbl_shell *sh, size_t argc, char **argv)
+     bt_link_copy_peer_name(name, sizeof(name));
+     pbl_shell_print(sh, "Device: %s", (name[0] != '\0') ? name : "<Unknown>");
+   }
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++  pbl_shell_print(sh, "Second phone: %s", bt_second_phone_is_on() ? "on" : "off");
++  pbl_bt_foreach_bond(prv_print_second, (void *)sh);
++#endif
+ 
+   return 0;
+ }
+ 
++#ifdef CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE
++static int prv_cmd_second(const struct pbl_shell *sh, size_t argc, char **argv) {
++  bt_second_phone_set_on(argv[1][0] == '1');
++  return 0;
++}
++
++PBL_SHELL_SUBCMD_ADD(sub_pebble_bt, second, nullptr, "Turn the second phone on or off <1|0>",
++                     prv_cmd_second, 2, 0);
++#endif
++
+ PBL_SHELL_SUBCMD_ADD(sub_pebble_bt, status, nullptr, "Show the Bluetooth status", prv_cmd_status, 0,
+                      0);
+ 
+diff --git a/subsys/bluetooth/Kconfig.defconfig b/subsys/bluetooth/Kconfig.defconfig
+index 07da1484..ffba3dfa 100644
+--- a/subsys/bluetooth/Kconfig.defconfig
++++ b/subsys/bluetooth/Kconfig.defconfig
+@@ -52,12 +52,17 @@ config NIMBLE_BLE_SVC_DIS_DEFAULT_READ_PERM
+ config NIMBLE_BLE_GATT_MAX_PROCS
+     default 8
+ 
++config NIMBLE_BLE_MAX_CONNECTIONS
++    default 2 if SERVICE_BLUETOOTH_SECOND_PHONE
++
+ # The firmware keeps one bonding: room for a second lets a new phone pair
+ # before the old bonding goes. Each bonding has a few subscriptions.
+ config NIMBLE_BLE_STORE_MAX_BONDS
++    default 3 if SERVICE_BLUETOOTH_SECOND_PHONE
+     default 2
+ 
+ config NIMBLE_BLE_STORE_MAX_CCCDS
++    default 24 if SERVICE_BLUETOOTH_SECOND_PHONE
+     default 16
+ 
+ endif # BT
+diff --git a/subsys/bluetooth/adv/adv.c b/subsys/bluetooth/adv/adv.c
+index 1a550278..e932af3a 100644
+--- a/subsys/bluetooth/adv/adv.c
++++ b/subsys/bluetooth/adv/adv.c
+@@ -4,6 +4,7 @@
+ #include "adv.h"
+ 
+ #include <pbl/bluetooth/adv.h>
++#include <pbl/bluetooth/bond.h>
+ #include <pbl/kernel/mutex.h>
+ #include <pbl/kernel/time.h>
+ #include <pbl/kernel/work.h>
+@@ -23,7 +24,9 @@ static PBL_MUTEX_DEFINE(s_lock);
+ static PBL_DELAYED_WORK_DEFINE(s_work, prv_work_fn);
+ static struct ble_gap_event_listener s_listener;
+ static const struct pbl_bt_adv_config *s_config;
+-static bool s_connected;
++static unsigned int s_num_conns;
++static size_t s_max_peers = SIZE_MAX;
++static unsigned int s_max_conns = MYNEWT_VAL(BLE_MAX_CONNECTIONS);
+ static const struct pbl_bt_adv *s_airing;
+ static bool s_airing_short;
+ static uint64_t s_churn_window_start;
+@@ -83,6 +86,16 @@ static void prv_silence(void) {
+   prv_set_airing(nullptr, false);
+ }
+ 
++/* With every bonded peer connected, nobody is left to reconnect. */
++static bool prv_is_needed(const struct pbl_bt_adv *adv) {
++#if MYNEWT_VAL(BLE_MAX_CONNECTIONS) > 1
++  return adv->resume_short_secs == 0U || s_num_conns == 0U ||
++         s_num_conns < PBL_MIN(pbl_bt_bond_count(), s_max_peers);
++#else
++  return true;
++#endif
++}
++
+ /* Airs what is enabled now, and comes back when that next changes. s_lock must be held. */
+ static void prv_update(void) {
+   const uint64_t now = pbl_uptime_ticks();
+@@ -91,9 +104,9 @@ static void prv_update(void) {
+   bool short_interval;
+   int rc;
+ 
+-  if (s_config != nullptr && !s_connected) {
++  if (s_config != nullptr && s_num_conns < s_max_conns) {
+     for (size_t i = 0; i < s_config->num_advs; i++) {
+-      if (s_config->advs[i]->enabled) {
++      if (s_config->advs[i]->enabled && prv_is_needed(s_config->advs[i])) {
+         adv = s_config->advs[i];
+         break;
+       }
+@@ -178,10 +191,14 @@ static int prv_gap_event(struct ble_gap_event *event, void *arg) {
+   if (s_config != nullptr) {
+     if (event->type == BLE_GAP_EVENT_CONNECT) {
+       /* A connection that failed ended the advertising all the same. */
+-      s_connected = (event->connect.status == 0);
++      if (event->connect.status == 0) {
++        s_num_conns++;
++      }
+       prv_set_airing(nullptr, false);
+     } else {
+-      s_connected = false;
++      if (s_num_conns > 0U) {
++        s_num_conns--;
++      }
+       prv_resume();
+     }
+     prv_update();
+@@ -198,7 +215,7 @@ void pbl_bt_adv_start(const struct pbl_bt_adv_config *config) {
+     config->advs[i]->short_until = 0U;
+   }
+   s_config = config;
+-  s_connected = false;
++  s_num_conns = 0U;
+   s_airing = nullptr;
+   s_churn_count = 0;
+   pbl_mutex_unlock(&s_lock);
+@@ -242,11 +259,29 @@ void pbl_bt_adv_disable(struct pbl_bt_adv *adv) {
+   pbl_mutex_unlock(&s_lock);
+ }
+ 
++void pbl_bt_adv_set_max_peers(size_t max) {
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  s_max_peers = max;
++  if (s_config != nullptr) {
++    prv_update();
++  }
++  pbl_mutex_unlock(&s_lock);
++}
++
++void pbl_bt_adv_set_max_conns(unsigned int max) {
++  pbl_mutex_lock(&s_lock, PBL_FOREVER);
++  s_max_conns = PBL_MIN(max, (unsigned int)MYNEWT_VAL(BLE_MAX_CONNECTIONS));
++  if (s_config != nullptr) {
++    prv_update();
++  }
++  pbl_mutex_unlock(&s_lock);
++}
++
+ void pbl_bt__adv_handle_sync(void) {
+   pbl_mutex_lock(&s_lock, PBL_FOREVER);
+   if (s_config != nullptr) {
+     /* The controller forgot what it aired. */
+-    s_connected = false;
++    s_num_conns = 0U;
+     prv_set_airing(nullptr, false);
+     prv_update();
+   }
+diff --git a/subsys/pp/transports/gatt/ppogatt.c b/subsys/pp/transports/gatt/ppogatt.c
+index 24116e31..7db68021 100644
+--- a/subsys/pp/transports/gatt/ppogatt.c
++++ b/subsys/pp/transports/gatt/ppogatt.c
+@@ -211,9 +211,12 @@ static void prv_forward_restart(void);
+ static void prv_forward_stop(void);
+ 
+ // -------------------------------------------------------------------------------------------------
++static bool (*s_accepts)(uint16_t conn_handle);
++
+ void pbl_pp_gatt_configure(const struct pbl_pp_gatt_config *config) {
+   memcpy(s_serial_number, config->serial_number, sizeof(s_serial_number));
+   s_set_responsiveness = config->set_responsiveness;
++  s_accepts = config->accepts;
+ }
+ 
+ void pbl_pp_gatt_reset_disconnect_counter(void) {
+@@ -1008,6 +1011,10 @@ void ppogatt_reversed_handle_subscribed(uint16_t conn_handle) {
+     PBL_LOG_WRN("Reversed PPoG subscribed: connection not encrypted; ignoring");
+     return;
+   }
++  if (s_accepts != nullptr && !s_accepts(conn_handle)) {
++    PBL_LOG_INFO("Reversed PPoG refused: not the main phone (conn_handle=%u)", conn_handle);
++    return;
++  }
+ 
+   prv_lock();
+   {
+diff --git a/tests/integration/bluetooth/test_two_phones.py b/tests/integration/bluetooth/test_two_phones.py
+new file mode 100644
+index 00000000..5760bac7
+--- /dev/null
++++ b/tests/integration/bluetooth/test_two_phones.py
+@@ -0,0 +1,350 @@
++# SPDX-License-Identifier: Apache-2.0
++
++"""Two phones at once (CONFIG_SERVICE_BLUETOOTH_SECOND_PHONE): an Android
++phone, paired first, with the Pebble protocol session, and an iPhone, which
++only gives its notifications."""
++
++import time
++
++import pytest
++from harness.errors import HarnessError, WatchTimeout
++from harness.helpers.phone import IOS
++from harness.helpers.ui import Button
++
++pytestmark = pytest.mark.integration_boards("qemu_emery")
++
++IPHONE_ADDRESS = "F0:BB:1E:00:00:02"
++NOTIFICATION_WINDOW = "Notification Window"
++
++
++def _open_bluetooth_settings(ui):
++    ui.go_home()
++    for window in ("Launcher Menu", "Settings", "Settings Window"):
++        ui.press(Button.SELECT)
++        deadline = time.monotonic() + 10
++        while ui.top_window() != window:
++            assert time.monotonic() < deadline, ui.window_stack()
++            time.sleep(0.2)
++        # Input is dropped until the transition ends.
++        time.sleep(1)
++
++
++def _make_iphone(phones, android, watch):
++    if watch.dut.second_ble_controller is None:
++        pytest.skip("no controller for a second phone")
++    iphone = phones(
++        address=IPHONE_ADDRESS,
++        name="second-iphone",
++        watch=watch.address(),
++        os=IOS,
++        controller=watch.dut.second_ble_controller,
++    )
++    iphone.ancs.clock = android.watch_time
++    return iphone
++
++
++def _attach(iphone):
++    """Connect the iPhone. Its Pebble app asks for a session as it would
++    alone, and is to get none."""
++    with pytest.raises(WatchTimeout, match="did not open the PPoGATT session"):
++        iphone.link.open(60)
++    iphone.ancs.wait_subscribed()
++
++
++def _is_linked(phone):
++    return phone.link._connection is not None
++
++
++def _notify(ui, android, iphone, text):
++    """The iPhone's notification is fetched and shown, and the Android
++    phone's session still answers."""
++    since = iphone.ancs.requests.mark()
++    notification = iphone.ancs.post(text, title="Second")
++    iphone.ancs.wait_fetched(notification.uid, since=since)
++    deadline = time.monotonic() + 10
++    while NOTIFICATION_WINDOW not in ui.modal_stack():
++        assert time.monotonic() < deadline, ui.modal_stack()
++        time.sleep(0.2)
++    assert android.watch_version() is not None
++    ui.go_home()
++
++
++def _status(dut):
++    lines = dut.prompt(dut.command("bt_status"))
++    return dict(line.strip().split(": ", 1) for line in lines if ": " in line)
++
++
++def _wait_status(dut, timeout=20, **expected):
++    deadline = time.monotonic() + timeout
++    while True:
++        status = _status(dut)
++        if all(status.get(k.replace("_", " ")) == v for k, v in expected.items()):
++            return
++        assert time.monotonic() < deadline, status
++        time.sleep(0.3)
++
++
++def _set_on(dut, on):
++    dut.prompt(dut.command("bt_second", on=int(on)))
++    _wait_status(dut, Second_phone="on" if on else "off")
++
++
++@pytest.fixture(autouse=True)
++def _switch_back_off(dut):
++    """The watch may be another test's next: leave it as it was."""
++    yield
++    _set_on(dut, False)
++
++
++@pytest.fixture
++def two(ui, watch, phones):
++    """Both phones paired and connected: the iPhone with the Bluetooth
++    settings open, as a bonded watch refuses new phones elsewhere."""
++    _set_on(watch.dut, True)
++    android = phones().connect()
++    watch.close_success()
++    _open_bluetooth_settings(ui)
++    iphone = _make_iphone(phones, android, watch)
++    _attach(iphone)
++    ui.go_home()
++    yield android, iphone
++    ui.go_home()
++
++
++def test_both_work(ui, two):
++    android, iphone = two
++    assert _is_linked(android) and _is_linked(iphone)
++    for i in range(3):
++        _notify(ui, android, iphone, f"Message {i}")
++    assert _is_linked(android) and _is_linked(iphone)
++
++
++def test_iphone_comes_back(ui, two):
++    """The iPhone leaves and returns without pairing again; the Android
++    phone never notices."""
++    android, iphone = two
++    iphone.link.drop()
++    iphone.link.wait_disconnected()
++    assert android.watch_version() is not None
++    _attach(iphone)
++    _notify(ui, android, iphone, "Back")
++
++
++def test_android_comes_back(ui, two):
++    """The Android phone leaves and returns, with its session, while the
++    iPhone's notifications go on."""
++    android, iphone = two
++    android.disconnect()
++    since = iphone.ancs.requests.mark()
++    # No Android session to ask for the time meanwhile.
++    iphone.ancs.clock = None
++    notification = iphone.ancs.post("Alone", title="Second", date=int(time.time()))
++    iphone.ancs.wait_fetched(notification.uid, since=since)
++    assert _is_linked(iphone)
++    android.connect()
++    iphone.ancs.clock = android.watch_time
++    _notify(ui, android, iphone, "Together")
++
++
++def test_iphone_first(ui, two):
++    """After both leave, the iPhone comes first: it is still the second."""
++    android, iphone = two
++    iphone.link.drop()
++    iphone.link.wait_disconnected()
++    android.disconnect()
++    _attach(iphone)
++    android.connect()
++    _notify(ui, android, iphone, "Early bird")
++
++
++def test_after_restart(dut, ui, two):
++    """Both bonds outlive a restart, and so do the roles."""
++    android, iphone = two
++    dut.reset()
++    iphone.link.wait_disconnected()
++    android.disconnect()
++    _attach(iphone)
++    android.connect()
++    _notify(ui, android, iphone, "Restarted")
++
++
++def _shot(ui, test_results_dir, name):
++    """The screen, kept in the results to look at."""
++    ui.wait_idle()
++    ui.screenshot().save(f"{test_results_dir}/{name}.png")
++
++
++def _toggle_second(ui, test_results_dir, name):
++    """Turn the second phone on or off from its menu in the settings, where
++    it is the last phone."""
++    _open_bluetooth_settings(ui)
++    for _ in range(2):
++        ui.press(Button.DOWN)
++        time.sleep(1)
++    _shot(ui, test_results_dir, f"{name}-list")
++    ui.press(Button.SELECT)
++    time.sleep(1.5)
++    ui.press(Button.DOWN)
++    time.sleep(1)
++    _shot(ui, test_results_dir, f"{name}-menu")
++    ui.press(Button.SELECT)
++    time.sleep(2)
++    _shot(ui, test_results_dir, f"{name}-after")
++    ui.go_home()
++
++
++def test_second_name(dut, two):
++    _wait_status(dut, Second="connected", Second_device="second-iphone")
++
++
++def test_turn_second_off(dut, ui, two, test_results_dir):
++    """Off, the iPhone is dropped and kept out, also after a restart, while
++    the Android phone goes on; on again, it comes back without pairing."""
++    android, iphone = two
++    _wait_status(dut, Second="connected", Second_device="second-iphone")
++    _toggle_second(ui, test_results_dir, "off")
++    iphone.link.wait_disconnected()
++    _wait_status(dut, Second="off", Connected="yes")
++    assert android.watch_version() is not None
++
++    dut.reset()
++    android.disconnect()
++    _wait_status(dut, Second="off")
++    # Alone in range, it is refused.
++    with pytest.raises((HarnessError, WatchTimeout)):
++        iphone.link.open(20)
++    android.connect()
++    _wait_status(dut, Second="off", Connected="yes")
++
++    _toggle_second(ui, test_results_dir, "on")
++    _wait_status(dut, Second="away")
++    _attach(iphone)
++    _notify(ui, android, iphone, "On again")
++
++
++def _down(ui, times):
++    for _ in range(times):
++        ui.press(Button.DOWN)
++        time.sleep(0.5)
++
++
++def _open_second_phone_item(ui):
++    """Settings > System > Debugging, on the item, its last one."""
++    ui.go_home()
++    for down in (0, 0, 11, 3):
++        _down(ui, down)
++        ui.press(Button.SELECT)
++        time.sleep(2)
++    ui.press(Button.UP)
++    time.sleep(1.5)
++    _down(ui, 7)
++
++
++def _forget_first(ui):
++    """Forget the first phone of the list, the Android phone when both are
++    connected."""
++    _open_bluetooth_settings(ui)
++    ui.press(Button.DOWN)
++    time.sleep(1)
++    ui.press(Button.SELECT)
++    time.sleep(1.5)
++    ui.press(Button.SELECT)
++    time.sleep(2)
++    ui.go_home()
++
++
++def test_off_by_default(dut, ui, watch, phones):
++    """With the switch off, a bonded watch takes no other phone, settings
++    open or not."""
++    android = phones().connect()
++    watch.close_success()
++    status = _status(dut)
++    assert status["Second phone"] == "off"
++    _open_bluetooth_settings(ui)
++    iphone = _make_iphone(phones, android, watch)
++    with pytest.raises((HarnessError, WatchTimeout)):
++        iphone.link.open(15)
++    ui.go_home()
++    assert android.watch_version() is not None
++    assert "Second" not in _status(dut)
++
++
++def test_switch_off_unpairs(dut, ui, two):
++    """The switch off leaves the watch with the Android phone alone."""
++    android, iphone = two
++    _set_on(dut, False)
++    iphone.link.wait_disconnected()
++    assert android.watch_version() is not None
++    android.disconnect()
++    dut.reset()
++    android.connect()
++    status = _status(dut)
++    assert status["Second phone"] == "off" and "Second" not in status
++
++
++def test_main_pairs_again(dut, ui, two, phones, watch, test_results_dir):
++    """The Android phone is forgotten and paired again: the iPhone, now the
++    older bond, is still the second one, also after a restart."""
++    android, iphone = two
++    _wait_status(dut, Second="connected", Second_device="second-iphone")
++    _forget_first(ui)
++    android.link.wait_disconnected()
++    _wait_status(dut, Connected="no", Second="connected")
++    since = iphone.ancs.requests.mark()
++    iphone.ancs.clock = None
++    note = iphone.ancs.post("Alone", title="Second", date=int(time.time()))
++    iphone.ancs.wait_fetched(note.uid, since=since)
++    ui.go_home()
++
++    _open_bluetooth_settings(ui)
++    _shot(ui, test_results_dir, "main-forgotten")
++    android.disconnect()
++    android.connect()
++    ui.go_home()
++    _wait_status(dut, Connected="yes", Second="connected")
++    iphone.ancs.clock = android.watch_time
++    _notify(ui, android, iphone, "Paired again")
++
++    dut.reset()
++    iphone.link.wait_disconnected()
++    android.disconnect()
++    _attach(iphone)
++    android.connect()
++    _wait_status(dut, Connected="yes", Second="connected")
++    _notify(ui, android, iphone, "Restarted")
++
++
++def test_only_second_left(dut, ui, two):
++    """The iPhone left alone becomes the main phone with the switch off."""
++    android, iphone = two
++    _forget_first(ui)
++    android.link.wait_disconnected()
++    _set_on(dut, False)
++    iphone.link.wait_disconnected()
++    iphone.connect()
++    assert iphone.watch_version() is not None
++
++
++def test_switch_in_debugging(dut, ui, test_results_dir):
++    """The switch is in the debugging settings, and outlives a restart."""
++    assert _status(dut)["Second phone"] == "off"
++    _open_second_phone_item(ui)
++    _shot(ui, test_results_dir, "debugging-off")
++    ui.press(Button.SELECT)
++    _wait_status(dut, Second_phone="on")
++    _shot(ui, test_results_dir, "debugging-on")
++    dut.reset()
++    _wait_status(dut, Second_phone="on")
++
++
++def test_main_forgets_watch(dut, ui, two):
++    """The Android phone forgets the watch and pairs again, which the watch
++    allows with its Bluetooth settings open: the roles stay."""
++    android, iphone = two
++    android.disconnect()
++    android.link.forget()
++    _open_bluetooth_settings(ui)
++    android.connect()
++    ui.go_home()
++    _wait_status(dut, Connected="yes", Second="connected")
++    _notify(ui, android, iphone, "Paired again")
+diff --git a/tests/integration/harness/ble/virtual.py b/tests/integration/harness/ble/virtual.py
+index ef0b366f..0eb275e9 100644
+--- a/tests/integration/harness/ble/virtual.py
++++ b/tests/integration/harness/ble/virtual.py
+@@ -34,6 +34,7 @@ class VirtualLink:
+         self._watch_address = watch_address
+         self.watch_port = None
+         self.host_port = None
++        self.second_host_port = None
+         self.control_port = None
+         self._log_path = log_path
+         self._log = None
+@@ -44,6 +45,11 @@ class VirtualLink:
+         """The harness's controller, as a Bumble transport."""
+         return f"tcp-client:127.0.0.1:{self.host_port}"
+ 
++    @property
++    def second_host_controller(self):
++        """Another of the harness's, for a second phone at the same time."""
++        return f"tcp-client:127.0.0.1:{self.second_host_port}"
++
+     def start(self):
+         os.makedirs(os.path.dirname(self._log_path) or ".", exist_ok=True)
+         self._log = open(self._log_path, "w")  # noqa: SIM115
+@@ -55,14 +61,17 @@ class VirtualLink:
+         # connections queue until the link serves them.
+         listeners = []
+         try:
+-            for _ in range(3):
++            for _ in range(4):
+                 listener = socket.socket()
+                 listeners.append(listener)
+                 listener.bind(("127.0.0.1", 0))
+                 listener.listen()
+-            self.watch_port, self.host_port, self.control_port = (
+-                listener.getsockname()[1] for listener in listeners
+-            )
++            (
++                self.watch_port,
++                self.host_port,
++                self.second_host_port,
++                self.control_port,
++            ) = (listener.getsockname()[1] for listener in listeners)
+             fds = [listener.fileno() for listener in listeners]
+             self._process = subprocess.Popen(
+                 [
+diff --git a/tests/integration/harness/commands.py b/tests/integration/harness/commands.py
+index 0319a208..db26f51a 100644
+--- a/tests/integration/harness/commands.py
++++ b/tests/integration/harness/commands.py
+@@ -13,6 +13,7 @@ SHELL = {
+     "bt_mac": "pebble bt mac",
+     "bt_pairing": "pebble bt pairing",
+     "bt_rediscover": "pebble bt rediscover",
++    "bt_second": "pebble bt second {on}",
+     "bt_status": "pebble bt status",
+     "bt_unpair": "bt bond wipe",
+     "click": "pebble button click {button}",
+diff --git a/tests/integration/harness/device/__init__.py b/tests/integration/harness/device/__init__.py
+index d18bfa97..6159610e 100644
+--- a/tests/integration/harness/device/__init__.py
++++ b/tests/integration/harness/device/__init__.py
+@@ -66,6 +66,7 @@ class DeviceAdapter(ABC):
+         #: watch's Bluetooth with, if any.
+         self.ble_controller = config.ble_controller
+         self._virtual_link = None
++        self.second_ble_controller = None
+         self._log_file = None
+         self._launched = False
+         self._log_listeners = [self.logs]
+@@ -187,6 +188,7 @@ class DeviceAdapter(ABC):
+         )
+         self._virtual_link.start()
+         self.ble_controller = self._virtual_link.host_controller
++        self.second_ble_controller = self._virtual_link.second_host_controller
+         return self._virtual_link.watch_port
+ 
+     def _bt_addr(self, option):
+diff --git a/tests/integration/harness/helpers/phone.py b/tests/integration/harness/helpers/phone.py
+index 47454cbf..8802ca83 100644
+--- a/tests/integration/harness/helpers/phone.py
++++ b/tests/integration/harness/helpers/phone.py
+@@ -263,9 +263,11 @@ class BumblePhone(Phone):
+         watch=None,
+         ppogatt=REVERSED,
+         os=ANDROID,
++        controller=None,
+         **link_options,
+     ):
+-        if not dut.ble_controller:
++        controller = controller or dut.ble_controller
++        if not controller:
+             raise HarnessError("no Bluetooth controller for the phone")
+         self.dut = dut
+         if os not in (ANDROID, IOS):
+@@ -281,7 +283,7 @@ class BumblePhone(Phone):
+             link_options["services"] = [self.ancs, self.ams, DeviceInformation()]
+         self.link = BleLink(
+             watch,
+-            dut.ble_controller,
++            controller,
+             keystore=keystore,
+             snoop=_snoop(keystore, address),
+             confirm_pairing=dut.confirm_pairing,
+diff --git a/third_party/nimble/store/prf_sync.c b/third_party/nimble/store/prf_sync.c
+index 25174236..1bb8f9f9 100644
+--- a/third_party/nimble/store/prf_sync.c
++++ b/third_party/nimble/store/prf_sync.c
+@@ -7,6 +7,7 @@
+ #include <string.h>
+ 
+ #include <pbl/bluetooth/prf_store.h>
++#include <pbl/kernel/mutex.h>
+ 
+ #include <host/ble_hs.h>
+ #include <host/ble_store.h>
+@@ -61,9 +62,55 @@ static const struct ble_store_value_sec *prv_find(const struct ble_store_value_s
+   return nullptr;
+ }
+ 
++#if MYNEWT_VAL(BLE_MAX_CONNECTIONS) > 1
++/* With two phones, the bonding to keep is the one that is not the second phone's. */
++static PBL_MUTEX_DEFINE(s_second_lock);
++static bool s_has_two;
++static ble_addr_t s_second_addr;
++
++void pbl_bt_prf_store_set_second(bool has_two, const ble_addr_t *second) {
++  pbl_mutex_lock(&s_second_lock, PBL_FOREVER);
++  s_has_two = has_two;
++  s_second_addr = (second != nullptr) ? *second : (ble_addr_t){};
++  pbl_mutex_unlock(&s_second_lock);
++}
++
++static void prv_keep_main(const ble_addr_t *last_addr) {
++  const struct ble_store_value_sec *secs = ble_store_config_peer_secs;
++  const int num = ble_store_config_num_peer_secs;
++  ble_addr_t second;
++  bool has_two;
++
++  pbl_mutex_lock(&s_second_lock, PBL_FOREVER);
++  has_two = s_has_two;
++  second = s_second_addr;
++  pbl_mutex_unlock(&s_second_lock);
++
++  if (!has_two || num == 0) {
++    return;
++  }
++
++  /* The one there, if it is still bonded; else the first; the second phone if alone. */
++  s_last_addr = *last_addr;
++  if (ble_addr_cmp(last_addr, &second) != 0 && prv_find(secs, num) != nullptr) {
++    return;
++  }
++  s_last_addr = secs[0].peer_addr;
++  for (int i = 0; i < num; i++) {
++    if (ble_addr_cmp(&secs[i].peer_addr, &second) != 0) {
++      s_last_addr = secs[i].peer_addr;
++      return;
++    }
++  }
++}
++#endif
++
+ int nimble_store__prf_sync_save(void) {
+   const struct ble_store_value_sec *peer;
+   const struct ble_store_value_sec *our;
++#if MYNEWT_VAL(BLE_MAX_CONNECTIONS) > 1
++  const ble_addr_t last_addr = s_last_addr;
++#endif
+   int ret;
+ 
+   prv_note_written(ble_store_config_our_secs, ble_store_config_num_our_secs, s_seen_our_secs,
+@@ -71,6 +118,10 @@ int nimble_store__prf_sync_save(void) {
+   prv_note_written(ble_store_config_peer_secs, ble_store_config_num_peer_secs, s_seen_peer_secs,
+                    &s_num_seen_peer_secs);
+ 
++#if MYNEWT_VAL(BLE_MAX_CONNECTIONS) > 1
++  prv_keep_main(&last_addr);
++#endif
++
+   peer = prv_find(ble_store_config_peer_secs, ble_store_config_num_peer_secs);
+   our = prv_find(ble_store_config_our_secs, ble_store_config_num_our_secs);
+   if (peer == nullptr) {
