@@ -3,8 +3,10 @@
 Unofficial PebbleOS firmware that keeps an **Android phone fully connected** while an **iPhone sends its
 notifications** to the same watch.
 
-> **Try it at your own risk.** This is not made, checked or supported by Core Devices. It has been tested on
-> **one** Pebble Time 2. Bad firmware can crash a watch or lose its settings. Keep the stock firmware file at hand.
+> **Minimally tested. Try it at your own risk.** This is not made, checked or supported by Core Devices. On a real
+> watch, only notifications from both phones have been confirmed, on **one** Pebble Time 2. Everything else,
+> such as pausing the iPhone and reconnecting, has only been tested in an emulator. Bad firmware can crash a watch
+> or lose its settings. Keep the stock firmware file at hand.
 
 ## What works
 
@@ -27,7 +29,7 @@ notifications** to the same watch.
 
 1. Download the [stock v4.48.3 firmware][stock] and keep it on the Android phone. It is your way back, and
    installs the same way.
-2. Download the `.pbz` from this repository's Releases page. Charge the watch above 50%.
+2. Download the `.pbz` from the [Releases page](https://github.com/astronomer-bh/pebble-two-phones/releases). Charge the watch above 50%.
 3. Pair the Android phone with the watch as usual, if it is not already.
 4. In the Pebble app's settings on the Android phone, turn on **Show debug options**.
 5. Open the watch's page, then **Firmware Update Debug > Sideload FW**, and pick the file.
